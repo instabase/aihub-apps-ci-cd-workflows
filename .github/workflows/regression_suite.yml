@@ -48,7 +48,7 @@ jobs:
           pip install pipx
           
           # Attempt to install from local file first
-          VERSION=$(ls cicd_aihub-*-py3-none-any.whl | sed 's/cicd_aihub-\(.*\)-py3-none-any.whl/\1/' | head -n 1)
+          VERSION=$(ls cicd_aihub-*-py3-none-any.whl 2>/dev/null | sed 's/cicd_aihub-\(.*\)-py3-none-any.whl/\1/' | head -n 1)
 
           if [ -n "$VERSION" ]; then
             echo "Found local .whl file: cicd_aihub-${VERSION}-py3-none-any.whl"
@@ -75,6 +75,8 @@ jobs:
             promote-solution --regression
           elif [ "$IS_ADVANCED" = "true" ] && [ -n "$SB_NAME" ] && [ "$SB_NAME" != "null" ]; then
             promote-sb-solution --regression
+          elif [ "$IS_ADVANCED" = "true" ]; then
+            promote-solution --regression
           else
             promote-build-solution --regression
           fi

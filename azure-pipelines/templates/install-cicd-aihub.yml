@@ -1,0 +1,42 @@
+# Shared steps to install the cicd_aihub wheel.
+# Mirrors the "Install dependencies" step used across the three GitHub Actions
+# workflows: prefer a local cicd_aihub-*-py3-none-any.whl shipped in the repo,
+# otherwise fall back to the latest GitHub release.
+#
+# Usage:
+#   - template: templates/install-cicd-aihub.yml
+
+steps:
+  - task: UsePythonVersion@0
+    displayName: Use Python 3.x
+    inputs:
+      versionSpec: '3.x'
+      addToPath: true
+
+  - bash: |
+      set -euo pipefail
+      python -m pip install --upgrade pip
+      pip install pipx
+      pipx ensurepath
+
+      # Prefer a wheel shipped in the repo.
+      VERSION=$(ls cicd_aihub-*-py3-none-any.whl 2>/dev/null \
+        | sed 's/cicd_aihub-\(.*\)-py3-none-any.whl/\1/' \
+        | head -n 1)
+
+      if [ -n "${VERSION}" ]; then
+        echo "Found local .whl file: cicd_aihub-${VERSION}-py3-none-any.whl"
+        pipx install "cicd_aihub-${VERSION}-py3-none-any.whl"
+      else
+        echo "No local .whl found. Installing from latest GitHub release."
+        LATEST_RELEASE=$(curl -fsSL https://api.github.com/repos/instabase/aihub-apps-ci-cd-workflows/releases/latest | jq -r .tag_name)
+        VERSION=${LATEST_RELEASE#v}
+        if ! pipx install "https://github.com/instabase/aihub-apps-ci-cd-workflows/releases/download/${LATEST_RELEASE}/cicd_aihub-${VERSION}-py3-none-any.whl"; then
+          echo "Failed to install cicd_aihub from GitHub release. Aborting."
+          exit 1
+        fi
+      fi
+
+      # Make the pipx-installed CLIs available to subsequent script steps.
+      echo "##vso[task.prependpath]$HOME/.local/bin"
+    displayName: Install cicd_aihub

@@ -91,7 +91,7 @@ To enable the CI/CD workflow, configure the following secrets in your GitHub rep
 **Mandatory for All Apps:**
 - `org` and `workspace`: Required for both source and target environments.
 - `app_id`: Needed when migrating an app.
-- `deployment_id`: Needed when migrating a deployment.
+- `deployment_id`: Needed when migrating an existing source deployment (see below for creating one without it).
 
 **Optional Settings:**
 - `dependencies`: List of dependencies for Advanced or Solution Build apps.
@@ -103,6 +103,21 @@ To enable the CI/CD workflow, configure the following secrets in your GitHub rep
 
 **Target App Details (Optional):**
 - The `target.app_details` section allows you to configure app settings when publishing to the target environment to allow you to explicitly control the target app settings.
+
+**For creating a deployment in Target without a source deployment:**
+- Leave `source.deployment_id` blank.
+- Add `deployment_details` under `target` (or `source`) in `config.json`. Only `name` is required:
+  ```json
+  "deployment_details": {
+    "name": "<Deployment Name>",
+    "description": "<Description>",
+    "human_review_mode": "<Review Mode>",
+    "human_review_level": "<Review Level>"
+  }
+  ```
+- Lookup order is `target.deployment_details`, then `deployment_details.json`, then `source.deployment_details`.
+- The deployment always points at the app published in the same run, so its version is the `version` in your app details.
+- Variables, integrations and review queues are only copied when a source deployment exists; otherwise configure them in Target.
 
 **Release Notes:**
 - Document the changes made to the app (this is required).

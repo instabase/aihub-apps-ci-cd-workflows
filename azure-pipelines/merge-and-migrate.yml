@@ -1,0 +1,262 @@
+# Azure DevOps equivalent of .github/workflows/merge_and_migrate.yml
+#
+# Trigger: push to main (i.e. when a PR is merged), or manual run with a
+# branch parameter.
+# Migrates the app to the target Instabase environment, tags the release on
+# success, and rolls back to the previous tag if app creation fails.
+#
+# Prerequisites in the ADO project:
+#   1. Variable Group "aihub-cicd-secrets" containing:
+#        SOURCE_HOST_URL, SOURCE_TOKEN,
+#        TARGET_HOST_URL, TARGET_TOKEN,
+#        PROXY_USER, PROXY_PASSWORD, PROXY_HOST, PROXY_PORT (optional)
+#   2. Project Settings > Repos > Security: grant the build identity
+#      "Contribute" and "Create tag" permissions on the repository.
+
+name: merge-and-migrate-$(Date:yyyyMMdd)-$(Rev:r)
+
+parameters:
+  - name: branch
+    displayName: Branch to deploy
+    type: string
+    default: main
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - README.md
+      - Contributing.md
+      - .github/*
+      - azure-pipelines/*
+      - '**/*.whl'
+
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Empty defaults so an unset proxy stays *empty*, not the literal string
+  # "$(PROXY_USER)" etc. The variable group below overrides any of these if
+  # actually defined there (later definitions win at the same scope).
+  - name: PROXY_USER
+    value: ''
+  - name: PROXY_PASSWORD
+    value: ''
+  - name: PROXY_HOST
+    value: ''
+  - name: PROXY_PORT
+    value: ''
+  - group: aihub-cicd-secrets
+
+jobs:
+  - job: migrate_to_target
+    displayName: Migration to Target
+    steps:
+      - checkout: self
+        persistCredentials: true
+        fetchDepth: 0
+        displayName: Check out code
+
+      - bash: |
+          set -euo pipefail
+          BRANCH="${{ parameters.branch }}"
+          if [ -z "$BRANCH" ]; then
+            BRANCH="main"
+          fi
+          # When triggered manually with a non-default branch, switch to it.
+          if [ "$BRANCH" != "${BUILD_SOURCEBRANCH#refs/heads/}" ]; then
+            git fetch origin "$BRANCH"
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+          fi
+          git log -1 --oneline
+        displayName: Resolve target branch
+
+      - template: templates/install-cicd-aihub.yml
+
+      - bash: |
+          set -euo pipefail
+          if [ ! -f config.json ]; then
+            echo "Error: config.json file not found"
+            exit 1
+          fi
+        displayName: Validate config.json
+
+      - bash: |
+          set -euo pipefail
+          IS_ADVANCED=$(jq -r '.source.is_advanced' config.json)
+          SB_NAME=$(jq -r '.source.sb_name' config.json)
+          FLOW_PATH=$(jq -r '.source.flow_path' config.json)
+          DEPENDENCIES=$(jq -r '.source.dependencies' config.json)
+          DEPS_FLAG=""
+          if [ -n "$DEPENDENCIES" ] && [ "$DEPENDENCIES" != "null" ]; then
+            DEPS_FLAG="--upload_dependencies"
+          fi
+
+          if [ "$IS_ADVANCED" = "true" ] && [ -n "$FLOW_PATH" ] && [ "$FLOW_PATH" != "null" ]; then
+            promote-solution --promote_solution_to_target $DEPS_FLAG
+          elif [ "$IS_ADVANCED" = "true" ] && [ -n "$SB_NAME" ] && [ "$SB_NAME" != "null" ]; then
+            promote-sb-solution --promote_solution_to_target $DEPS_FLAG
+          elif [ "$IS_ADVANCED" = "true" ]; then
+            promote-solution --promote_solution_to_target $DEPS_FLAG
+          else
+            promote-build-solution --create_build_project --rebuild
+          fi
+
+          PROJECT_ID=$(jq -r '.target.project_id' config.json)
+          echo "Extracted Project ID: $PROJECT_ID"
+          echo "##vso[task.setvariable variable=PROJECT_ID]$PROJECT_ID"
+        name: create_project_step
+        displayName: Create or Upload Project
+        env:
+          SOURCE_HOST_URL: $(SOURCE_HOST_URL)
+          SOURCE_TOKEN: $(SOURCE_TOKEN)
+          TARGET_HOST_URL: $(TARGET_HOST_URL)
+          TARGET_TOKEN: $(TARGET_TOKEN)
+          PROXY_USER: $(PROXY_USER)
+          PROXY_PASSWORD: $(PROXY_PASSWORD)
+          PROXY_HOST: $(PROXY_HOST)
+          PROXY_PORT: $(PROXY_PORT)
+
+      - bash: |
+          # Mark this step as the source of failure for the rollback condition
+          # below. We do this with a trap so the actual exit code is still
+          # honored (ADO reports the step as failed) while letting us tell the
+          # rollback step apart from later failures (e.g. deployment).
+          trap 'echo "##vso[task.setvariable variable=APP_STEP_FAILED]true"' ERR
+          set -euo pipefail
+
+          IS_ADVANCED=$(jq -r '.source.is_advanced' config.json)
+          SB_NAME=$(jq -r '.source.sb_name' config.json)
+          FLOW_PATH=$(jq -r '.source.flow_path' config.json)
+          REBUILD=$(jq -r '.settings.rebuild' config.json)
+          REBUILD_FLAG=""
+          if [ "$REBUILD" = "true" ]; then
+            REBUILD_FLAG="--rebuild"
+          fi
+
+          if [ "$IS_ADVANCED" = "true" ] && [ -n "$FLOW_PATH" ] && [ "$FLOW_PATH" != "null" ]; then
+            promote-solution --publish_advanced_app
+          elif [ "$IS_ADVANCED" = "true" ] && [ -n "$SB_NAME" ] && [ "$SB_NAME" != "null" ]; then
+            promote-sb-solution --publish_advanced_app
+          elif [ "$IS_ADVANCED" = "true" ]; then
+            promote-solution --publish_advanced_app
+          else
+            promote-build-solution --publish_build_app $REBUILD_FLAG
+          fi
+        name: create_app_step
+        displayName: Create App
+        env:
+          SOURCE_HOST_URL: $(SOURCE_HOST_URL)
+          SOURCE_TOKEN: $(SOURCE_TOKEN)
+          TARGET_HOST_URL: $(TARGET_HOST_URL)
+          TARGET_TOKEN: $(TARGET_TOKEN)
+          PROXY_USER: $(PROXY_USER)
+          PROXY_PASSWORD: $(PROXY_PASSWORD)
+          PROXY_HOST: $(PROXY_HOST)
+          PROXY_PORT: $(PROXY_PORT)
+
+      - bash: |
+          set -euo pipefail
+          IS_ADVANCED=$(jq -r '.source.is_advanced' config.json)
+          SB_NAME=$(jq -r '.source.sb_name' config.json)
+          FLOW_PATH=$(jq -r '.source.flow_path' config.json)
+          # Create a deployment when we have a source deployment to copy,
+          # deployment_details in config.json, or an existing target
+          # deployment to re-point at the new app.
+          HAS_DEPLOYMENT_CONFIG=$(jq -r '[.source.deployment_id, .source.deployment_details, .target.deployment_details, .target.deployment_id] | map(select(. != null and . != "" and . != {})) | length' config.json)
+          DEPLOY_FLAG=""
+          if [ "$HAS_DEPLOYMENT_CONFIG" -gt 0 ]; then
+            DEPLOY_FLAG="--create_deployment"
+          else
+            echo "No deployment configured; skipping deployment."
+          fi
+
+          if [ "$IS_ADVANCED" = "true" ] && [ -n "$FLOW_PATH" ] && [ "$FLOW_PATH" != "null" ]; then
+            promote-solution $DEPLOY_FLAG
+          elif [ "$IS_ADVANCED" = "true" ] && [ -n "$SB_NAME" ] && [ "$SB_NAME" != "null" ]; then
+            promote-sb-solution $DEPLOY_FLAG
+          elif [ "$IS_ADVANCED" = "true" ]; then
+            promote-solution $DEPLOY_FLAG
+          else
+            promote-build-solution $DEPLOY_FLAG
+          fi
+        name: create_deployment_step
+        displayName: Create Deployment
+        env:
+          SOURCE_HOST_URL: $(SOURCE_HOST_URL)
+          SOURCE_TOKEN: $(SOURCE_TOKEN)
+          TARGET_HOST_URL: $(TARGET_HOST_URL)
+          TARGET_TOKEN: $(TARGET_TOKEN)
+          PROXY_USER: $(PROXY_USER)
+          PROXY_PASSWORD: $(PROXY_PASSWORD)
+          PROXY_HOST: $(PROXY_HOST)
+          PROXY_PORT: $(PROXY_PORT)
+
+      - bash: |
+          set -euo pipefail
+          git config --global user.email "no-reply@dev.azure.com"
+          git config --global user.name "Azure Pipelines"
+          # Use the version that was published: build apps prefer
+          # target.app_details; all apps then fall back to app_details.json
+          # and finally source.app_details.
+          IS_ADVANCED=$(jq -r '.source.is_advanced' config.json)
+          APP_RELEASE_VERSION=""
+          if [ "$IS_ADVANCED" != "true" ]; then
+            APP_RELEASE_VERSION=$(jq -r '.target.app_details.version // empty' config.json)
+          fi
+          if [ -z "$APP_RELEASE_VERSION" ] && [ -f app_details.json ]; then
+            APP_RELEASE_VERSION=$(jq -r '.version // empty' app_details.json)
+          fi
+          if [ -z "$APP_RELEASE_VERSION" ]; then
+            APP_RELEASE_VERSION=$(jq -r '.source.app_details.version // empty' config.json)
+          fi
+          if [ -z "$APP_RELEASE_VERSION" ]; then
+            echo "Warning: no app version found in target.app_details, app_details.json or source.app_details; skipping release tag."
+            exit 0
+          fi
+          git tag -f -a "v${APP_RELEASE_VERSION}" -m "Release version ${APP_RELEASE_VERSION}"
+          git push origin "v${APP_RELEASE_VERSION}" --force
+        displayName: Create or Update Tag for Release
+        condition: succeeded()
+
+      - bash: |
+          set -euo pipefail
+          git fetch --tags
+          LATEST_TAG=$(git tag --sort=-v:refname | head -n 1)
+          echo "Latest tag found: $LATEST_TAG"
+
+          if [ -z "$LATEST_TAG" ]; then
+            echo "No previous version found. Deleting build..."
+            promote-build-solution --delete_build
+            exit 1
+          fi
+
+          echo "Reverting to previous version: $LATEST_TAG"
+          git reset --hard "$LATEST_TAG"
+          git clean -fd
+
+          REBUILD=$(jq -r '.settings.rebuild // "false"' config.json)
+          REBUILD_FLAG=""
+          if [ "$REBUILD" = "true" ]; then
+            REBUILD_FLAG="--rebuild"
+          fi
+
+          jq --arg project_id "$PROJECT_ID" '.target.project_id = $project_id' config.json > config_updated.json && mv config_updated.json config.json
+          promote-build-solution --create_build_project $REBUILD_FLAG
+        displayName: Rollback to Previous Version
+        # Run only when the Create App step failed (mirrors the GitHub Actions behavior).
+        condition: and(failed(), eq(variables['APP_STEP_FAILED'], 'true'))
+        env:
+          SOURCE_HOST_URL: $(SOURCE_HOST_URL)
+          SOURCE_TOKEN: $(SOURCE_TOKEN)
+          TARGET_HOST_URL: $(TARGET_HOST_URL)
+          TARGET_TOKEN: $(TARGET_TOKEN)
+          PROXY_USER: $(PROXY_USER)
+          PROXY_PASSWORD: $(PROXY_PASSWORD)
+          PROXY_HOST: $(PROXY_HOST)
+          PROXY_PORT: $(PROXY_PORT)
+          PROJECT_ID: $(PROJECT_ID)

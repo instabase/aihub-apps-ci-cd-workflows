@@ -116,10 +116,15 @@ jobs:
           IS_ADVANCED=$(jq -r '.source.is_advanced' config.json)
           SB_NAME=$(jq -r '.source.sb_name' config.json)
           FLOW_PATH=$(jq -r '.source.flow_path' config.json)
-          DEPLOYMENT_ID=$(jq -r '.source.deployment_id' config.json)
+          # Create a deployment when we have a source deployment to copy,
+          # deployment_details in config.json, or an existing target
+          # deployment to re-point at the new app.
+          HAS_DEPLOYMENT_CONFIG=$(jq -r '[.source.deployment_id, .source.deployment_details, .target.deployment_details, .target.deployment_id] | map(select(. != null and . != "" and . != {})) | length' config.json)
           DEPLOY_FLAG=""
-          if [ -n "$DEPLOYMENT_ID" ] && [ "$DEPLOYMENT_ID" != "null" ]; then
+          if [ "$HAS_DEPLOYMENT_CONFIG" -gt 0 ]; then
             DEPLOY_FLAG="--create_deployment"
+          else
+            echo "No deployment configured; skipping deployment."
           fi
           if [ "$IS_ADVANCED" = "true" ] && [ -n "$FLOW_PATH" ] && [ "$FLOW_PATH" != "null" ]; then
             promote-solution $DEPLOY_FLAG
@@ -136,7 +141,24 @@ jobs:
         run: |
           git config --global user.email "no-reply@github.com"
           git config --global user.name "GitHub Actions"
-          APP_RELEASE_VERSION=$(jq -r '.version' app_details.json)
+          # Use the version that was published: build apps prefer
+          # target.app_details; all apps then fall back to app_details.json
+          # and finally source.app_details.
+          IS_ADVANCED=$(jq -r '.source.is_advanced' config.json)
+          APP_RELEASE_VERSION=""
+          if [ "$IS_ADVANCED" != "true" ]; then
+            APP_RELEASE_VERSION=$(jq -r '.target.app_details.version // empty' config.json)
+          fi
+          if [ -z "$APP_RELEASE_VERSION" ] && [ -f app_details.json ]; then
+            APP_RELEASE_VERSION=$(jq -r '.version // empty' app_details.json)
+          fi
+          if [ -z "$APP_RELEASE_VERSION" ]; then
+            APP_RELEASE_VERSION=$(jq -r '.source.app_details.version // empty' config.json)
+          fi
+          if [ -z "$APP_RELEASE_VERSION" ]; then
+            echo "Warning: no app version found in target.app_details, app_details.json or source.app_details; skipping release tag."
+            exit 0
+          fi
           git tag -f -a "v${APP_RELEASE_VERSION}" -m "Release version ${APP_RELEASE_VERSION}"
           git push origin "v${APP_RELEASE_VERSION}" --force
 

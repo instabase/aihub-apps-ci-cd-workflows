@@ -1,0 +1,127 @@
+# Azure DevOps equivalent of .github/workflows/regression_suite.yml
+#
+# Trigger: Pull Request opened against main (and manual runs).
+# Note: Unlike GitHub's `pull_request: types: [opened]`, ADO PR triggers fire
+# on every push to the source branch while the PR is open. The "skip if no
+# regression tests" guard below makes repeated runs cheap, and committing the
+# regression_output/ back to the source branch is idempotent.
+#
+# Prerequisites:
+#   1. Variable Group "aihub-cicd-secrets" with SOURCE_/TARGET_ vars.
+#   2. Configure this YAML as a Build Validation policy on `main` in
+#      Project Settings > Repos > <repo> > Policies > Branch policies. ADO
+#      requires PR validation to be wired through branch policies (the `pr:`
+#      block alone is not enough for Azure Repos).
+#   3. Build identity needs "Contribute" on the repo to push regression results
+#      back to the PR source branch.
+
+name: regression-suite-$(Date:yyyyMMdd)-$(Rev:r)
+
+parameters:
+  - name: branch
+    displayName: Branch to run regression suite
+    type: string
+    default: main
+
+trigger: none
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Empty defaults so an unset proxy stays *empty*, not the literal string
+  # "$(PROXY_USER)" etc. (regression doesn't currently use proxy vars, but the
+  # consistency keeps all three pipelines uniform.)
+  - name: PROXY_USER
+    value: ''
+  - name: PROXY_PASSWORD
+    value: ''
+  - name: PROXY_HOST
+    value: ''
+  - name: PROXY_PORT
+    value: ''
+  - group: aihub-cicd-secrets
+
+jobs:
+  - job: regression_suite
+    displayName: Regression Suite
+    steps:
+      - checkout: self
+        persistCredentials: true
+        fetchDepth: 0
+        displayName: Check out code
+
+      - bash: |
+          set -euo pipefail
+          if [ ! -f config.json ]; then
+            echo "Error: config.json file not found"
+            exit 1
+          fi
+
+          REGRESSION_COUNT=$(jq -r '.regression | length' config.json)
+          if [ "$REGRESSION_COUNT" -eq 0 ]; then
+            echo "No regression tests found, skipping workflow."
+            echo "##vso[task.setvariable variable=skip_workflow]true"
+            exit 0
+          fi
+        displayName: Validate config.json
+
+      - template: templates/install-cicd-aihub.yml
+        # Note: templates can't be conditioned, so install always runs. The
+        # subsequent steps are gated on `skip_workflow` to short-circuit work.
+
+      - bash: |
+          set -euo pipefail
+          IS_ADVANCED=$(jq -r '.source.is_advanced' config.json)
+          SB_NAME=$(jq -r '.source.sb_name' config.json)
+          FLOW_PATH=$(jq -r '.source.flow_path' config.json)
+
+          if [ "$IS_ADVANCED" = "true" ] && [ -n "$FLOW_PATH" ] && [ "$FLOW_PATH" != "null" ]; then
+            promote-solution --regression
+          elif [ "$IS_ADVANCED" = "true" ] && [ -n "$SB_NAME" ] && [ "$SB_NAME" != "null" ]; then
+            promote-sb-solution --regression
+          elif [ "$IS_ADVANCED" = "true" ]; then
+            promote-solution --regression
+          else
+            promote-build-solution --regression
+          fi
+        displayName: Run regression tests
+        condition: and(succeeded(), ne(variables['skip_workflow'], 'true'))
+        env:
+          SOURCE_HOST_URL: $(SOURCE_HOST_URL)
+          SOURCE_TOKEN: $(SOURCE_TOKEN)
+          TARGET_HOST_URL: $(TARGET_HOST_URL)
+          TARGET_TOKEN: $(TARGET_TOKEN)
+
+      - bash: |
+          set -euo pipefail
+          # On a PR build, SYSTEM_PULLREQUEST_SOURCEBRANCH is the head ref
+          # (e.g. refs/heads/feature/foo). On a manual run it is empty, so we
+          # fall back to the `branch` parameter.
+          if [ "$BUILD_REASON" = "PullRequest" ] && [ -n "${SYSTEM_PULLREQUEST_SOURCEBRANCH:-}" ]; then
+            SRC_BRANCH="$SYSTEM_PULLREQUEST_SOURCEBRANCH"
+          else
+            SRC_BRANCH="refs/heads/${{ parameters.branch }}"
+          fi
+          BRANCH="${SRC_BRANCH#refs/heads/}"
+          echo "Pushing regression results to: $BRANCH"
+
+          git config --global user.email "no-reply@dev.azure.com"
+          git config --global user.name "Azure Pipelines"
+
+          git fetch origin "$BRANCH"
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+
+          git add -f regression_output/
+          git status
+          git commit -m "Regression Results added" --allow-empty
+          git push origin "HEAD:$BRANCH"
+        displayName: Commit regression results to feature branch
+        condition: and(succeeded(), ne(variables['skip_workflow'], 'true'))
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)

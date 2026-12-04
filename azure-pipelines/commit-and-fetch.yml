@@ -1,0 +1,115 @@
+# Azure DevOps equivalent of .github/workflows/commit_and_fetch.yml
+#
+# Trigger: push to feature/* branches.
+# On every push, fetch the latest app data from the source Instabase
+# environment and commit it back to the same feature branch.
+#
+# Prerequisites in the ADO project:
+#   1. Create a Variable Group named "aihub-cicd-secrets" in
+#      Pipelines > Library and add the following (mark tokens/passwords as secret):
+#        SOURCE_HOST_URL, SOURCE_TOKEN,
+#        TARGET_HOST_URL, TARGET_TOKEN,
+#        PROXY_USER, PROXY_PASSWORD, PROXY_HOST, PROXY_PORT (optional)
+#   2. Project Settings > Repos > Security: grant the build identity
+#      (e.g. "<Project> Build Service") the "Contribute" permission so the
+#      pipeline can push commits back. The pipeline uses System.AccessToken
+#      via `persistCredentials: true` on checkout.
+
+name: commit-and-fetch-$(Date:yyyyMMdd)-$(Rev:r)
+
+trigger:
+  branches:
+    include:
+      - feature/*
+  paths:
+    exclude:
+      - README.md
+      - Contributing.md
+
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Empty defaults so an unset proxy stays *empty*, not the literal string
+  # "$(PROXY_USER)" etc. The variable group below overrides any of these if
+  # actually defined there (later definitions win at the same scope).
+  - name: PROXY_USER
+    value: ''
+  - name: PROXY_PASSWORD
+    value: ''
+  - name: PROXY_HOST
+    value: ''
+  - name: PROXY_PORT
+    value: ''
+  - group: aihub-cicd-secrets
+
+jobs:
+  - job: development
+    displayName: Fetch and Commit Latest Code
+    steps:
+      - checkout: self
+        persistCredentials: true
+        fetchDepth: 0
+        displayName: Check out code
+
+      - template: templates/install-cicd-aihub.yml
+
+      - bash: |
+          set -euo pipefail
+          if [ ! -f config.json ]; then
+            echo "Error: config.json file not found"
+            exit 1
+          fi
+        displayName: Validate config.json
+
+      - bash: |
+          set -euo pipefail
+          IS_ADVANCED=$(jq -r '.source.is_advanced' config.json)
+          SB_NAME=$(jq -r '.source.sb_name' config.json)
+          FLOW_PATH=$(jq -r '.source.flow_path' config.json)
+          PROJECT_ID=$(jq -r '.source.project_id' config.json)
+          APP_ID=$(jq -r '.source.app_id' config.json)
+          SOURCE_APP_DETAILS=$(jq -r '.source.app_details // empty' config.json)
+          SOURCE_BINARY_PATH=$(jq -r '.source.ibflowbin_path // empty' config.json)
+          SOURCE_SOLUTION_PATH=$(jq -r '.source.solution_path // empty' config.json)
+
+          if [ "$IS_ADVANCED" = "true" ] && [ -n "$FLOW_PATH" ] && [ "$FLOW_PATH" != "null" ]; then
+            promote-solution --compile_solution --download_solution
+          elif [ "$IS_ADVANCED" = "true" ] && [ -n "$SB_NAME" ] && [ "$SB_NAME" != "null" ]; then
+            promote-sb-solution --compile_solution --download_solution
+          elif [ "$IS_ADVANCED" = "true" ] && { [ -n "$APP_ID" ] && [ "$APP_ID" != "null" ] || { [ -n "$SOURCE_APP_DETAILS" ] && { [ -n "$SOURCE_BINARY_PATH" ] || [ -n "$SOURCE_SOLUTION_PATH" ]; }; }; }; then
+            promote-solution --download_solution
+          elif [ "$IS_ADVANCED" = "false" ] && { [ -n "$PROJECT_ID" ] && [ "$PROJECT_ID" != "null" ] || [ -n "$APP_ID" ] && [ "$APP_ID" != "null" ] || [ -n "$SOURCE_APP_DETAILS" ]; }; then
+            promote-build-solution --download_solution
+          else
+            echo "Error: not a valid config.json"
+            exit 1
+          fi
+        displayName: Fetch Latest App Data
+        env:
+          SOURCE_HOST_URL: $(SOURCE_HOST_URL)
+          SOURCE_TOKEN: $(SOURCE_TOKEN)
+          TARGET_HOST_URL: $(TARGET_HOST_URL)
+          TARGET_TOKEN: $(TARGET_TOKEN)
+          PROXY_USER: $(PROXY_USER)
+          PROXY_PASSWORD: $(PROXY_PASSWORD)
+          PROXY_HOST: $(PROXY_HOST)
+          PROXY_PORT: $(PROXY_PORT)
+
+      - bash: |
+          set -euo pipefail
+          BRANCH="${BUILD_SOURCEBRANCH#refs/heads/}"
+          git config --global user.email "no-reply@dev.azure.com"
+          git config --global user.name "Azure Pipelines"
+
+          COMMIT_MESSAGE=$(jq -r '.release_notes // "Automated commit from Azure Pipelines"' config.json)
+          git checkout -B "$BRANCH"
+          git add -f .
+          git status
+          git commit -m "$COMMIT_MESSAGE" --allow-empty
+          git push origin "HEAD:$BRANCH"
+        displayName: Commit app data to feature branch
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
